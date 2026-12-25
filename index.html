@@ -228,27 +228,54 @@
       }
 
       #webcam-wrapper {
-        width: 140px;
-        height: 105px;
-        border: 1px solid rgba(212, 175, 55, 0.3);
-        background: rgba(0, 0, 0, 0.5);
-        border-radius: 8px;
+        position: relative;
+        width: 160px;
+        height: 120px;
+        border: 1px solid rgba(212, 175, 55, 0.4);
+        background: rgba(0, 0, 0, 0.55);
+        border-radius: 10px;
         overflow: hidden;
         display: flex;
         justify-content: center;
         align-items: center;
         margin-bottom: 10px;
         backdrop-filter: blur(4px);
+        cursor: pointer;
       }
 
       #webcam-preview {
         width: 100%;
         height: 100%;
         transform: scaleX(-1);
+        display: block;
+      }
+
+      #webcam-status {
+        position: absolute;
+        left: 0;
+        right: 0;
+        bottom: 0;
+        padding: 3px 6px;
+        font-size: 11px;
+        line-height: 1.25;
+        text-align: center;
+        color: #fceea7;
+        background: rgba(0, 0, 0, 0.62);
+        font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+        pointer-events: none;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
       }
 
       #webcam {
-        display: none;
+        position: fixed;
+        left: -9999px;
+        top: -9999px;
+        width: 1px;
+        height: 1px;
+        opacity: 0;
+        pointer-events: none;
       }
 
       .btn-group {
@@ -531,8 +558,9 @@
       </div>
 
       <div class="controls-container">
-        <div id="webcam-wrapper">
+        <div id="webcam-wrapper" title="Bấm để bật lại camera nếu chưa hiện">
           <canvas id="webcam-preview"></canvas>
+          <div id="webcam-status">Đang bật camera...</div>
         </div>
       </div>
     </div>
@@ -599,7 +627,7 @@
       </div>
     </div>
 
-    <video id="webcam" autoplay playsinline></video>
+    <video id="webcam" autoplay playsinline muted></video>
     <audio id="bg-music" loop></audio>
     <script type="module">
       import * as THREE from "three";
@@ -787,6 +815,9 @@
         particleSystem = particleSystem.filter((p) => p.type !== "PHOTO");
         if (STATE.mode === "FOCUS") STATE.mode = STATE.prevMode || "TREE";
         STATE.focusTarget = null;
+        photoDeck = [];
+        photoDeckIndex = 0;
+        lastPickedPhotoMesh = null;
       }
 
       function setMusicSrc(src) {
@@ -2603,9 +2634,115 @@
       }
 
       // ==========================================
-      // MediaPipe
+      // MediaPipe & Optimized Hand Recognition
       // ==========================================
+      let photoDeck = [];
+      let photoDeckIndex = 0;
+      let lastPickedPhotoMesh = null;
+      let webcamLoopStarted = false;
+      let webcamInitInProgress = false;
+
+      const GESTURE = {
+        stable: "NONE",
+        candidate: "NONE",
+        candidateSince: 0,
+        lastHandTime: 0,
+        victoryStart: 0,
+        fistEndingStart: 0,
+      };
+
+      function setWebcamStatus(text) {
+        const el = document.getElementById("webcam-status");
+        if (el && el.textContent !== text) el.textContent = text;
+      }
+
+      function pickNextPhoto() {
+        const photos = particleSystem.filter((p) => p.type === "PHOTO");
+        if (!photos.length) return null;
+
+        // Lọc lại deck nếu danh sách ảnh thay đổi
+        const validSet = new Set(photos.map((p) => p.mesh));
+        photoDeck = photoDeck.filter((m) => validSet.has(m));
+
+        if (!photoDeck.length) {
+          const meshes = photos.map((p) => p.mesh);
+          for (let i = meshes.length - 1; i > 0; i--) {
+            const j = Math.floor(Math.random() * (i + 1));
+            [meshes[i], meshes[j]] = [meshes[j], meshes[i]];
+          }
+          // Tránh trùng ngay tấm vừa xem cuối vòng trước
+          if (meshes.length > 1 && meshes[meshes.length - 1] === lastPickedPhotoMesh) {
+            [meshes[0], meshes[meshes.length - 1]] = [
+              meshes[meshes.length - 1],
+              meshes[0],
+            ];
+          }
+          photoDeck = meshes;
+          photoDeckIndex = 0;
+        }
+
+        const chosen = photoDeck.pop();
+        lastPickedPhotoMesh = chosen;
+        photoDeckIndex = Math.min(photos.length, photoDeckIndex + 1);
+        return chosen;
+      }
+
+      async function createHandLandmarkerSafe(vision) {
+        const modelAssetPath =
+          "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task";
+        const common = {
+          runningMode: "VIDEO",
+          numHands: 1,
+          minHandDetectionConfidence: 0.45,
+          minHandPresenceConfidence: 0.45,
+          minTrackingConfidence: 0.45,
+        };
+        try {
+          return await HandLandmarker.createFromOptions(vision, {
+            baseOptions: { modelAssetPath, delegate: "GPU" },
+            ...common,
+          });
+        } catch (gpuErr) {
+          console.warn("MediaPipe GPU fallback to CPU:", gpuErr);
+          return await HandLandmarker.createFromOptions(vision, {
+            baseOptions: { modelAssetPath, delegate: "CPU" },
+            ...common,
+          });
+        }
+      }
+
+      async function startCameraStream() {
+        if (!navigator.mediaDevices?.getUserMedia) {
+          throw new Error("Trình duyệt không hỗ trợ camera");
+        }
+        try {
+          return await navigator.mediaDevices.getUserMedia({
+            video: {
+              width: { ideal: 640 },
+              height: { ideal: 480 },
+              facingMode: "user",
+            },
+            audio: false,
+          });
+        } catch {
+          return await navigator.mediaDevices.getUserMedia({
+            video: true,
+            audio: false,
+          });
+        }
+      }
+
       async function initMediaPipe() {
+        if (webcamInitInProgress) return;
+        webcamInitInProgress = true;
+        const wrapper = document.getElementById("webcam-wrapper");
+        if (wrapper && !wrapper.dataset.boundRetry) {
+          wrapper.dataset.boundRetry = "1";
+          wrapper.addEventListener("click", () => {
+            if (!video?.srcObject || !handLandmarker) initMediaPipe();
+          });
+        }
+
         try {
           video = document.getElementById("webcam");
           webcamCanvas = document.getElementById("webcam-preview");
@@ -2613,60 +2750,83 @@
           webcamCanvas.width = 160;
           webcamCanvas.height = 120;
 
-          const vision = await FilesetResolver.forVisionTasks(
-            "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.3/wasm"
-          );
-          handLandmarker = await HandLandmarker.createFromOptions(vision, {
-            baseOptions: {
-              modelAssetPath:
-                "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task",
-              delegate: "GPU",
-            },
-            runningMode: "VIDEO",
-            numHands: 1, // ✅ keep 1 hand (as your current design)
-          });
+          setWebcamStatus("Đang bật camera...");
 
-          if (navigator.mediaDevices?.getUserMedia) {
-            const stream = await navigator.mediaDevices.getUserMedia({
-              video: {
-                width: { ideal: 1280 },
-                height: { ideal: 720 },
-                frameRate: { ideal: 30, max: 30 },
-              },
-              audio: false,
-            });
+          if (!video.srcObject) {
+            const stream = await startCameraStream();
             video.srcObject = stream;
-            video.addEventListener("loadeddata", predictWebcam);
+            await video.play().catch(() => {});
           }
+
+          if (!webcamLoopStarted) {
+            webcamLoopStarted = true;
+            requestAnimationFrame(predictWebcam);
+          }
+
+          if (!handLandmarker) {
+            setWebcamStatus("Đang tải AI tay...");
+            const vision = await FilesetResolver.forVisionTasks(
+              "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.3/wasm"
+            );
+            handLandmarker = await createHandLandmarkerSafe(vision);
+          }
+
+          setWebcamStatus("Đưa tay vào khung");
         } catch (err) {
           console.warn("MediaPipe Init Failed:", err);
-          const wrapper = document.getElementById("webcam-wrapper");
-          if (wrapper) wrapper.style.display = "none";
+          const name = err?.name || "";
+          if (name === "NotAllowedError" || name === "PermissionDeniedError") {
+            setWebcamStatus("Chưa cấp quyền cam");
+          } else if (name === "NotReadableError" || name === "TrackStartError") {
+            setWebcamStatus("Cam đang bị tab khác dùng");
+          } else if (name === "NotFoundError") {
+            setWebcamStatus("Không thấy webcam");
+          } else {
+            setWebcamStatus("Bấm để bật lại cam");
+          }
+        } finally {
+          webcamInitInProgress = false;
         }
       }
 
       let lastVideoTime = -1;
-      async function predictWebcam() {
-        if (video.currentTime !== lastVideoTime) {
-          lastVideoTime = video.currentTime;
-          if (handLandmarker) {
-            const result = handLandmarker.detectForVideo(
-              video,
-              performance.now()
-            );
-            drawSkeleton(result);
-            processGestures(result);
+      function predictWebcam() {
+        if (video && video.readyState >= 2 && video.videoWidth > 0) {
+          if (video.currentTime !== lastVideoTime) {
+            lastVideoTime = video.currentTime;
+            if (handLandmarker) {
+              try {
+                const result = handLandmarker.detectForVideo(
+                  video,
+                  performance.now()
+                );
+                drawSkeleton(result);
+                processGestures(result);
+              } catch (e) {
+                drawSkeleton(null);
+              }
+            } else {
+              drawSkeleton(null);
+            }
           }
         }
         requestAnimationFrame(predictWebcam);
       }
 
       function drawSkeleton(result) {
-        webcamCtx.clearRect(0, 0, webcamCanvas.width, webcamCanvas.height);
-        if (result.landmarks && result.landmarks.length > 0) {
+        const w = webcamCanvas.width;
+        const h = webcamCanvas.height;
+        webcamCtx.clearRect(0, 0, w, h);
+
+        if (video && video.readyState >= 2 && video.videoWidth > 0) {
+          webcamCtx.save();
+          webcamCtx.globalAlpha = 0.55;
+          webcamCtx.drawImage(video, 0, 0, w, h);
+          webcamCtx.restore();
+        }
+
+        if (result?.landmarks && result.landmarks.length > 0) {
           const lm = result.landmarks[0];
-          const w = webcamCanvas.width;
-          const h = webcamCanvas.height;
           webcamCtx.strokeStyle = "#eebb66";
           webcamCtx.lineWidth = 2;
           webcamCtx.fillStyle = "#ffffff";
@@ -2687,7 +2847,49 @@
         }
       }
 
+      function classifyHandGesture(lm) {
+        const wrist = lm[0];
+        const dist2D = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
+        const palmSize = Math.max(0.06, dist2D(wrist, lm[9]));
+
+        const isExt = (tip, pip, mcp) =>
+          dist2D(tip, wrist) > dist2D(pip, wrist) * 1.1 &&
+          dist2D(tip, wrist) > dist2D(mcp, wrist) * 1.22;
+        const isCurl = (tip, pip) =>
+          dist2D(tip, wrist) < dist2D(pip, wrist) * 1.07;
+
+        const indexExt = isExt(lm[8], lm[6], lm[5]);
+        const middleExt = isExt(lm[12], lm[10], lm[9]);
+        const ringExt = isExt(lm[16], lm[14], lm[13]);
+        const pinkyExt = isExt(lm[20], lm[18], lm[17]);
+
+        const indexCurl = isCurl(lm[8], lm[6]);
+        const middleCurl = isCurl(lm[12], lm[10]);
+        const ringCurl = isCurl(lm[16], lm[14]);
+        const pinkyCurl = isCurl(lm[20], lm[18]);
+
+        const pinchRatio = dist2D(lm[4], lm[8]) / palmSize;
+        const pinchEnter = STATE.mode === "FOCUS" ? 0.52 : 0.4;
+
+        const isFist = indexCurl && middleCurl && ringCurl && pinkyCurl;
+        const isOpen = indexExt && middleExt && ringExt && pinkyExt;
+        const isVictory = indexExt && middleExt && ringCurl && pinkyCurl;
+        const isOneFinger = indexExt && middleCurl && ringCurl && pinkyCurl;
+        const isPinch = !isFist && pinchRatio < pinchEnter;
+
+        if (isOneFinger && STATE.isEndingLocked) return "ONE_FINGER";
+        if (isFist && STATE.isFestiveLocked && !STATE.isEndingLocked) return "FIST";
+        if (isVictory && !STATE.isFestiveLocked) return "VICTORY";
+        if (isPinch && !STATE.isFestiveLocked) return "PINCH";
+        if (isOpen && !STATE.isFestiveLocked) return "OPEN";
+        if (isFist) return "FIST";
+        if (isOneFinger) return "ONE_FINGER";
+        return "NEUTRAL";
+      }
+
       function processGestures(result) {
+        const now = performance.now();
+
         if (result.landmarks && result.landmarks.length > 0) {
           const audio = document.getElementById("bg-music");
           const iconSpan = document.querySelector("#music-toggle span");
@@ -2701,54 +2903,28 @@
               })
               .catch(() => {});
           }
-        }
-        if (result.landmarks && result.landmarks.length > 0) {
+
+          GESTURE.lastHandTime = now;
           STATE.hand.detected = true;
           const lm = result.landmarks[0];
-          STATE.hand.x = (1 - lm[9].x - 0.5) * 2;
-          STATE.hand.y = (lm[9].y - 0.5) * 2;
 
-          const thumbTip = lm[4];
-          const indexTip = lm[8];
-          const indexPip = lm[6];
-          const middleTip = lm[12];
-          const middlePip = lm[10];
-          const ringTip = lm[16];
-          const ringPip = lm[14];
-          const pinkyTip = lm[20];
-          const pinkyPip = lm[18];
+          // Làm mượt vị trí tay (EMA) giúp xoay cây không bị rung giật
+          const rawX = (1 - lm[9].x - 0.5) * 2;
+          const rawY = (lm[9].y - 0.5) * 2;
+          STATE.hand.x += (rawX - STATE.hand.x) * 0.35;
+          STATE.hand.y += (rawY - STATE.hand.y) * 0.35;
 
-          const pinchDist = Math.hypot(
-            thumbTip.x - indexTip.x,
-            thumbTip.y - indexTip.y
-          );
+          const rawGesture = classifyHandGesture(lm);
+          if (rawGesture !== GESTURE.candidate) {
+            GESTURE.candidate = rawGesture;
+            GESTURE.candidateSince = now;
+          }
+          // Giữ ổn định ~110ms trước khi đổi cử chỉ (chống nhấp nháy 1 frame)
+          if (now - GESTURE.candidateSince >= 110) {
+            GESTURE.stable = GESTURE.candidate;
+          }
 
-          const indexExtended = indexTip.y < indexPip.y;
-          const middleExtended = middleTip.y < middlePip.y;
-          const ringExtended = ringTip.y < ringPip.y;
-          const pinkyExtended = pinkyTip.y < pinkyPip.y;
-
-          const middleCurled = middleTip.y > middlePip.y - 0.02;
-          const ringCurled = ringTip.y > ringPip.y - 0.02;
-          const pinkyCurled = pinkyTip.y > pinkyPip.y - 0.02;
-
-          const isVictory =
-            indexExtended && middleExtended && ringCurled && pinkyCurled;
-
-          const isOpen =
-            indexExtended && middleExtended && ringExtended && pinkyExtended;
-
-          const isFist =
-            !indexExtended &&
-            !middleExtended &&
-            !ringExtended &&
-            !pinkyExtended &&
-            pinchDist > 0.05;
-
-          // ✅ ONE FINGER (index) — trigger morph ONLY in ENDING
-          const isOneFinger =
-            indexExtended && middleCurled && ringCurled && pinkyCurled;
-
+          const g = GESTURE.stable;
           let currentScatterValue = 0;
           if (foliageSystem && foliageSystem.material.uniforms.uScatter) {
             currentScatterValue =
@@ -2756,55 +2932,85 @@
           }
 
           if (STATE.isEndingLocked) {
-            // ✅ In ending: wait one-finger hold to morph
             if (!STATE.nickMorphTriggered) {
-              if (isOneFinger) {
-                if (!STATE.oneFingerStart)
-                  STATE.oneFingerStart = performance.now();
-                if (performance.now() - STATE.oneFingerStart > 250) {
+              if (g === "ONE_FINGER") {
+                setWebcamStatus("☝️ Đang ghép hình...");
+                if (!STATE.oneFingerStart) STATE.oneFingerStart = now;
+                if (now - STATE.oneFingerStart > 220) {
                   triggerNickMorph();
+                  setWebcamStatus("🎁 Đã mở bất ngờ");
                 }
               } else {
                 STATE.oneFingerStart = 0;
+                setWebcamStatus("☝️ Giơ 1 ngón mở quà");
               }
+            } else {
+              setWebcamStatus("🎄 Merry Christmas");
             }
           } else if (STATE.isFestiveLocked) {
-            if (isFist) {
-              STATE.isEndingLocked = true;
+            if (g === "FIST") {
+              if (!GESTURE.fistEndingStart) GESTURE.fistEndingStart = now;
+              if (now - GESTURE.fistEndingStart > 200) {
+                STATE.isEndingLocked = true;
+                setWebcamStatus("✊ Mở đoạn kết");
+              }
+            } else {
+              GESTURE.fistEndingStart = 0;
+              setWebcamStatus("✊ Nắm tay xem lời chúc");
             }
           } else {
-            if (
-              isVictory &&
-              STATE.mode === "TREE" &&
-              currentScatterValue < 0.1
-            ) {
-              STATE.mode = "FESTIVE";
-              STATE.isFestiveLocked = true;
-              setBackground("BLUE");
-            } else if (pinchDist < 0.1) {
-              if (STATE.mode !== "FOCUS") {
-                STATE.prevMode = STATE.mode;
-                STATE.mode = "FOCUS";
-                const photos = particleSystem.filter((p) => p.type === "PHOTO");
-                if (photos.length)
-                  STATE.focusTarget =
-                    photos[Math.floor(Math.random() * photos.length)].mesh;
-              }
-            } else if (isOpen) {
-              STATE.mode = "SCATTER";
-              STATE.focusTarget = null;
-            } else {
-              if (STATE.mode === "FOCUS") {
-                STATE.mode = STATE.prevMode || "TREE";
+            if (g === "VICTORY" && STATE.mode === "TREE" && currentScatterValue < 0.35) {
+              if (!GESTURE.victoryStart) GESTURE.victoryStart = now;
+              setWebcamStatus("✌️ Giữ để bắn pháo hoa");
+              if (now - GESTURE.victoryStart > 220) {
+                STATE.mode = "FESTIVE";
+                STATE.isFestiveLocked = true;
                 STATE.focusTarget = null;
+                setBackground("BLUE");
+                setWebcamStatus("🎆 Chế độ lễ hội");
+              }
+            } else {
+              GESTURE.victoryStart = 0;
+              if (g === "PINCH") {
+                if (STATE.mode !== "FOCUS") {
+                  STATE.prevMode = STATE.mode;
+                  STATE.mode = "FOCUS";
+                  STATE.focusTarget = pickNextPhoto();
+                }
+                const totalPhotos = particleSystem.filter(
+                  (p) => p.type === "PHOTO"
+                ).length;
+                setWebcamStatus(
+                  totalPhotos
+                    ? `🤏 Xem ảnh (${photoDeckIndex}/${totalPhotos})`
+                    : "🤏 Xem ảnh"
+                );
+              } else if (g === "OPEN") {
+                STATE.mode = "SCATTER";
+                STATE.focusTarget = null;
+                setWebcamStatus("✋ Bung ảnh");
               } else {
-                STATE.mode = "TREE";
+                if (STATE.mode === "FOCUS") {
+                  STATE.mode = STATE.prevMode || "TREE";
+                  STATE.focusTarget = null;
+                } else {
+                  STATE.mode = "TREE";
+                }
+                setWebcamStatus("✋ Bung · 🤏 Ảnh · ✌️ Pháo");
               }
             }
           }
-        } else {
+        } else if (now - GESTURE.lastHandTime > 220) {
           STATE.hand.detected = false;
-          if (!STATE.isFestiveLocked) STATE.mode = "TREE";
+          GESTURE.candidate = "NONE";
+          GESTURE.stable = "NONE";
+          GESTURE.victoryStart = 0;
+          GESTURE.fistEndingStart = 0;
+          if (!STATE.isFestiveLocked) {
+            STATE.mode = "TREE";
+            STATE.focusTarget = null;
+            setWebcamStatus("Đưa tay vào khung");
+          }
         }
       }
 
