@@ -611,13 +611,13 @@
           </div>
         </div>
 
-        <div class="settings-note">
+        <div class="settings-note" id="set-storage-note">
           Bấm Lưu thì ảnh, nhạc và chữ được ghi thẳng vào thư mục dự án
           (assets/photos, assets/music, config.json).
         </div>
 
         <div class="settings-actions">
-          <span></span>
+          <button class="s-btn" type="button" id="set-reset-all" style="display: none">Khôi phục mặc định</button>
           <div class="right">
             <button class="s-btn" type="button" id="set-cancel">Đóng</button>
             <button class="s-btn primary" type="button" id="set-save">Lưu</button>
@@ -742,12 +742,89 @@
         photos: [],
       };
       const SETTINGS = { ...DEFAULT_SETTINGS };
-      let settingsEditable = false; // true khi chạy bằng server.js (start.bat)
-      let availableSongs = [];
+      let settingsEditable = false;
+      let settingsMode = "browser"; // "server" khi chạy start.bat, "browser" khi mở online (GitHub Pages)
+      let baseStaticConfig = { ...DEFAULT_SETTINGS };
+      const BUILTIN_SONGS = ["song1_yihuik.mp3", "song2_yixun.mp3", "song3.mp3"];
+      let availableSongs = [...BUILTIN_SONGS];
+      let savedBrowserSongs = []; // [{ id: "idb:song:...", name: "..." }]
+      const idbBlobUrls = new Map();
+      const idbBlobNames = new Map();
+      const idbGifUrls = new Set();
+
+      const IDB_NAME = "xmas-tree-settings:" + (location.pathname || "/");
+      function openSettingsDB() {
+        return new Promise((resolve, reject) => {
+          const req = indexedDB.open(IDB_NAME, 1);
+          req.onupgradeneeded = () => {
+            const db = req.result;
+            if (!db.objectStoreNames.contains("meta")) db.createObjectStore("meta");
+            if (!db.objectStoreNames.contains("blobs")) db.createObjectStore("blobs");
+          };
+          req.onsuccess = () => resolve(req.result);
+          req.onerror = () => reject(req.error);
+        });
+      }
+      async function idbGet(store, key) {
+        const db = await openSettingsDB();
+        return new Promise((resolve, reject) => {
+          const tx = db.transaction(store, "readonly");
+          const req = tx.objectStore(store).get(key);
+          req.onsuccess = () => resolve(req.result);
+          req.onerror = () => reject(req.error);
+        });
+      }
+      async function idbPut(store, key, val) {
+        const db = await openSettingsDB();
+        return new Promise((resolve, reject) => {
+          const tx = db.transaction(store, "readwrite");
+          tx.objectStore(store).put(val, key);
+          tx.oncomplete = () => resolve();
+          tx.onerror = () => reject(tx.error);
+        });
+      }
+      async function idbDel(store, key) {
+        const db = await openSettingsDB();
+        return new Promise((resolve, reject) => {
+          const tx = db.transaction(store, "readwrite");
+          tx.objectStore(store).delete(key);
+          tx.oncomplete = () => resolve();
+          tx.onerror = () => reject(tx.error);
+        });
+      }
+      async function idbClearAll() {
+        const db = await openSettingsDB();
+        return new Promise((resolve, reject) => {
+          const tx = db.transaction(["meta", "blobs"], "readwrite");
+          tx.objectStore("meta").clear();
+          tx.objectStore("blobs").clear();
+          tx.oncomplete = () => resolve();
+          tx.onerror = () => reject(tx.error);
+        });
+      }
+
+      function registerIdbBlob(key, blob, name = "") {
+        if (idbBlobUrls.has(key)) URL.revokeObjectURL(idbBlobUrls.get(key));
+        const url = URL.createObjectURL(blob);
+        idbBlobUrls.set(key, url);
+        if (name) idbBlobNames.set(key, name);
+        const lower = (name || "").toLowerCase();
+        if (blob.type === "image/gif" || lower.endsWith(".gif")) idbGifUrls.add(url);
+        return url;
+      }
 
       const isHexColor = (v) => typeof v === "string" && /^#[0-9a-f]{6}$/i.test(v);
-      const assetUrl = (p) => "./" + String(p).replace(/^\.?\//, "").split("/").map(encodeURIComponent).join("/");
-      const fileName = (p) => String(p).split("/").pop();
+      const assetUrl = (p) => {
+        const s = String(p || "");
+        if (!s) return "";
+        if (s.startsWith("idb:")) return idbBlobUrls.get(s) || "";
+        return "./" + s.replace(/^\.?\//, "").split("/").map(encodeURIComponent).join("/");
+      };
+      const fileName = (p) => {
+        const s = String(p || "");
+        if (s.startsWith("idb:")) return idbBlobNames.get(s) || s.slice(4);
+        return s.split("/").pop();
+      };
 
       function applyConfig(cfg) {
         for (const k of ["recipient", "wish", "signature", "music"])
@@ -756,24 +833,57 @@
         if (Array.isArray(cfg.photos)) SETTINGS.photos = cfg.photos.filter((p) => typeof p === "string");
         if (Array.isArray(cfg.songs)) availableSongs = cfg.songs;
         DEFAULT_RESOURCES.music = SETTINGS.music ? assetUrl(SETTINGS.music) : "";
-        DEFAULT_RESOURCES.photos = SETTINGS.photos.map(assetUrl);
+        DEFAULT_RESOURCES.photos = SETTINGS.photos.map(assetUrl).filter(Boolean);
         CONFIG.colors.emeraldGreen = parseInt(SETTINGS.leafColor.slice(1), 16);
       }
 
-      // Có server.js: đọc /api/config (sửa được). Không có: đọc config.json (chỉ xem).
+      // Có server.js: đọc /api/config (lưu thẳng vào máy). Không có (GitHub Pages): đọc config.json + lưu trong trình duyệt.
       async function loadConfig() {
         try {
           const res = await fetch("./api/config", { cache: "no-store" });
           if (res.ok) {
             applyConfig(await res.json());
             settingsEditable = true;
+            settingsMode = "server";
             return;
           }
         } catch {}
+        settingsEditable = true;
+        settingsMode = "browser";
+        availableSongs = [...BUILTIN_SONGS];
         try {
           const res = await fetch("./config.json", { cache: "no-store" });
-          if (res.ok) applyConfig(await res.json());
+          if (res.ok) {
+            baseStaticConfig = { ...DEFAULT_SETTINGS, ...(await res.json()) };
+            applyConfig(baseStaticConfig);
+          }
         } catch {}
+        try {
+          const saved = await idbGet("meta", "config");
+          const songs = await idbGet("meta", "songs");
+          if (Array.isArray(songs)) savedBrowserSongs = songs;
+          if (saved && typeof saved === "object") {
+            const keys = new Set();
+            if (Array.isArray(saved.photos)) {
+              saved.photos.forEach((p) => {
+                if (typeof p === "string" && p.startsWith("idb:")) keys.add(p);
+              });
+            }
+            if (typeof saved.music === "string" && saved.music.startsWith("idb:")) {
+              keys.add(saved.music);
+            }
+            for (const s of savedBrowserSongs) {
+              if (s?.id) keys.add(s.id);
+            }
+            for (const k of keys) {
+              const rec = await idbGet("blobs", k);
+              if (rec?.blob) registerIdbBlob(k, rec.blob, rec.name || "");
+            }
+            applyConfig(saved);
+          }
+        } catch (err) {
+          console.warn("Load browser settings failed:", err);
+        }
       }
 
       function subtitleText() {
@@ -850,8 +960,17 @@
         const panel = $("settings-panel");
         const toast = $("settings-toast");
         const toggle = $("settings-toggle");
-        if (!settingsEditable) return; // xem-only: ẩn nút ⚙
+        if (!settingsEditable) return;
         toggle.classList.add("ready");
+
+        const storageNote = $("set-storage-note");
+        const resetBtn = $("set-reset-all");
+        if (settingsMode === "browser") {
+          if (storageNote)
+            storageNote.textContent =
+              "Bấm Lưu để lưu ảnh, nhạc và lời chúc ngay trên trình duyệt này.";
+          if (resetBtn) resetBtn.style.display = "inline-block";
+        }
 
         let draft = null;
         const thumbUrls = [];
@@ -902,16 +1021,21 @@
           const none = new Option("— Không có nhạc —", "");
           sel.add(none);
           for (const name of availableSongs) sel.add(new Option(name, `assets/music/${name}`));
+          if (settingsMode === "browser") {
+            for (const s of savedBrowserSongs) sel.add(new Option(s.name, s.id));
+          }
           for (const [i, f] of draft.newSongs.entries())
             sel.add(new Option(`${f.name} (mới)`, `new:${i}`));
           sel.value = draft.music;
         }
 
         async function open() {
-          // đọc lại để thấy cả ảnh/nhạc vừa chép tay vào thư mục
-          try {
-            applyConfig(await api("GET", "./api/config"));
-          } catch {}
+          if (settingsMode === "server") {
+            // đọc lại để thấy cả ảnh/nhạc vừa chép tay vào thư mục
+            try {
+              applyConfig(await api("GET", "./api/config"));
+            } catch {}
+          }
           draft = {
             photos: SETTINGS.photos.map((p) => ({ path: p, name: fileName(p) })),
             removed: [],
@@ -943,32 +1067,77 @@
           showToast("Đang lưu…");
           try {
             const photosBefore = SETTINGS.photos.join("|");
+            let cfg;
 
-            for (const p of draft.removed)
-              await api("DELETE", `./api/photos?name=${encodeURIComponent(fileName(p))}`);
+            if (settingsMode === "server") {
+              for (const p of draft.removed)
+                await api("DELETE", `./api/photos?name=${encodeURIComponent(fileName(p))}`);
 
-            const order = [];
-            for (const item of draft.photos) {
-              if (item.file) {
-                const r = await api("POST", `./api/photos?name=${encodeURIComponent(item.file.name)}`, item.file);
-                order.push(r.path);
-              } else order.push(item.path);
+              const order = [];
+              for (const item of draft.photos) {
+                if (item.file) {
+                  const r = await api("POST", `./api/photos?name=${encodeURIComponent(item.file.name)}`, item.file);
+                  order.push(r.path);
+                } else order.push(item.path);
+              }
+
+              let music = draft.music;
+              for (const [i, f] of draft.newSongs.entries()) {
+                const r = await api("POST", `./api/music?name=${encodeURIComponent(f.name)}`, f);
+                if (music === `new:${i}`) music = r.path;
+              }
+
+              cfg = await api("POST", "./api/config", {
+                recipient: $("set-recipient").value,
+                wish: $("set-wish").value,
+                signature: $("set-signature").value,
+                leafColor: $("set-leaf").value,
+                music,
+                photos: order,
+              }, true);
+            } else {
+              for (const p of draft.removed) {
+                if (p.startsWith("idb:")) {
+                  await idbDel("blobs", p);
+                  if (idbBlobUrls.has(p)) {
+                    URL.revokeObjectURL(idbBlobUrls.get(p));
+                    idbBlobUrls.delete(p);
+                  }
+                }
+              }
+
+              const order = [];
+              for (const item of draft.photos) {
+                if (item.file) {
+                  const key = `idb:photo:${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+                  await idbPut("blobs", key, { blob: item.file, name: item.file.name });
+                  registerIdbBlob(key, item.file, item.file.name);
+                  order.push(key);
+                } else {
+                  order.push(item.path);
+                }
+              }
+
+              let music = draft.music;
+              for (const [i, f] of draft.newSongs.entries()) {
+                const key = `idb:song:${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+                await idbPut("blobs", key, { blob: f, name: f.name });
+                registerIdbBlob(key, f, f.name);
+                savedBrowserSongs.push({ id: key, name: f.name });
+                if (music === `new:${i}`) music = key;
+              }
+
+              cfg = {
+                recipient: $("set-recipient").value.slice(0, 500),
+                wish: $("set-wish").value.slice(0, 500),
+                signature: $("set-signature").value.slice(0, 500),
+                leafColor: $("set-leaf").value,
+                music,
+                photos: order,
+              };
+              await idbPut("meta", "config", cfg);
+              await idbPut("meta", "songs", savedBrowserSongs);
             }
-
-            let music = draft.music;
-            for (const [i, f] of draft.newSongs.entries()) {
-              const r = await api("POST", `./api/music?name=${encodeURIComponent(f.name)}`, f);
-              if (music === `new:${i}`) music = r.path;
-            }
-
-            const cfg = await api("POST", "./api/config", {
-              recipient: $("set-recipient").value,
-              wish: $("set-wish").value,
-              signature: $("set-signature").value,
-              leafColor: $("set-leaf").value,
-              music,
-              photos: order,
-            }, true);
 
             applyConfig(cfg);
             applyTextSettings();
@@ -981,10 +1150,34 @@
             close();
           } catch (err) {
             console.warn("Save failed:", err);
-            showToast("Lưu không được: " + err.message + ". Cửa sổ server (start.bat) còn mở không?", true);
+            showToast(
+              settingsMode === "server"
+                ? "Lưu không được: " + err.message + ". Cửa sổ server (start.bat) còn mở không?"
+                : "Lưu không được: " + err.message,
+              true
+            );
           } finally {
             btn.disabled = false;
           }
+        }
+
+        if (resetBtn) {
+          resetBtn.onclick = async () => {
+            if (settingsMode !== "browser") return;
+            await idbClearAll();
+            for (const u of idbBlobUrls.values()) URL.revokeObjectURL(u);
+            idbBlobUrls.clear();
+            idbBlobNames.clear();
+            idbGifUrls.clear();
+            savedBrowserSongs = [];
+            applyConfig(baseStaticConfig);
+            applyTextSettings();
+            applyLeafColor(SETTINGS.leafColor);
+            setMusicSrc(DEFAULT_RESOURCES.music);
+            clearPhotos();
+            createDefaultPhotos();
+            close();
+          };
         }
 
         toggle.addEventListener("click", (e) => {
@@ -2318,7 +2511,8 @@
         const loader = new THREE.TextureLoader();
 
         DEFAULT_RESOURCES.photos.forEach((url) => {
-          const isGif = url.toLowerCase().endsWith(".gif");
+          if (!url) return;
+          const isGif = url.toLowerCase().endsWith(".gif") || idbGifUrls.has(url);
           if (isGif) {
             fetch(url)
               .then((res) => {
